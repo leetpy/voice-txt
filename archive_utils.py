@@ -37,6 +37,11 @@ def extract_audio_files(archive_path, destination, supported_extensions):
 
                 normalized = info.filename.replace("\\", "/")
                 path = PurePosixPath(normalized)
+                if (
+                    any(part.casefold() == "__macosx" for part in path.parts)
+                    or path.name.startswith("._")
+                ):
+                    continue
                 if Path(path.name).suffix.lower() not in supported_extensions:
                     continue
                 if path.is_absolute() or ".." in path.parts or len(path.parts) > 2:

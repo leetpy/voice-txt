@@ -30,6 +30,22 @@ class ArchiveUtilsTest(unittest.TestCase):
             self.assertEqual([path.name for path in extracted], ["first.mp3"])
             self.assertEqual(extracted[0].read_bytes(), b"audio")
 
+    def test_ignores_macos_metadata_files(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            archive_path = self.make_zip(
+                root,
+                {
+                    "voices/first.wav": b"audio",
+                    "__MACOSX/._voices": b"metadata",
+                    "__MACOSX/voices/._first.wav": b"metadata",
+                },
+            )
+
+            extracted = extract_audio_files(archive_path, root / "audio", SUPPORTED)
+
+            self.assertEqual([path.name for path in extracted], ["first.wav"])
+
     def test_rejects_audio_below_one_folder(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)

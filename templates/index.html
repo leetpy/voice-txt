@@ -160,6 +160,7 @@
           <small>
             <span id="progress-text">0 / 0</span>
             · 耗时 <span id="elapsed">00:00:00</span>
+            · 平均耗时 <span id="average-time">--</span>
             · 预计剩余 <span id="remaining">--</span>
           </small>
         </div>
@@ -183,6 +184,7 @@
     const statusTitle = document.querySelector('#status-title');
     const progressText = document.querySelector('#progress-text');
     const elapsed = document.querySelector('#elapsed');
+    const averageTime = document.querySelector('#average-time');
     const remaining = document.querySelector('#remaining');
     const progress = document.querySelector('#progress');
     const message = document.querySelector('#message');
@@ -237,6 +239,18 @@
       return formatElapsed(Math.ceil(secondsPerFile * remainingFiles));
     }
 
+    function calculateAverageTime(task) {
+      if (task.status === 'idle') {
+        return '--';
+      }
+      const completed = Number(task.completed) || 0;
+      if (completed === 0) {
+        return task.status === 'uploading' || task.status === 'processing' ? '计算中' : '--';
+      }
+      const secondsPerFile = (Number(task.elapsed_seconds) || 0) / completed;
+      return `${formatElapsed(Math.ceil(secondsPerFile))} / 个`;
+    }
+
     function render(task) {
       const busy = task.status !== 'idle';
       taskIsBusy = busy;
@@ -250,6 +264,7 @@
       progress.value = task.completed || 0;
       progressText.textContent = `${task.completed || 0} / ${task.total || 0}`;
       elapsed.textContent = formatElapsed(task.elapsed_seconds);
+      averageTime.textContent = calculateAverageTime(task);
       remaining.textContent = estimateRemaining(task);
       message.textContent = task.message || '';
       message.className = `message ${task.status === 'failed' ? 'error' : task.status === 'completed' ? 'success' : ''}`;
