@@ -54,11 +54,47 @@
     }
     label { display: block; margin-bottom: 10px; font-weight: 700; }
     input[type="file"] {
-      width: 100%;
-      padding: 16px;
-      border: 1px dashed #8f9697;
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .drop-zone {
+      display: grid;
+      min-height: 156px;
+      place-items: center;
+      padding: 24px;
+      border: 2px dashed #8f9697;
       background: #f8f7f2;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease;
+    }
+    .drop-zone:hover, .drop-zone:focus-visible, .drop-zone.dragging {
+      border-color: var(--accent);
+      background: #fff8ef;
+      outline: none;
+      transform: translate(-2px, -2px);
+    }
+    .drop-zone.disabled {
+      border-color: #b9bbb8;
+      background: #edede8;
       color: var(--muted);
+      cursor: not-allowed;
+      transform: none;
+    }
+    .drop-main { display: block; font-weight: 700; }
+    .drop-hint { display: block; margin-top: 8px; color: var(--muted); font-size: 13px; }
+    .file-name {
+      display: block;
+      max-width: 100%;
+      margin-top: 12px;
+      overflow-wrap: anywhere;
+      color: var(--accent-dark);
+      font-size: 14px;
     }
     button, .download {
       display: inline-flex;
@@ -106,20 +142,27 @@
 
     <section class="panel" aria-labelledby="upload-title">
       <form id="upload-form">
-        <label id="upload-title" for="zip-file">选择 ZIP 文件</label>
+        <label id="upload-title" for="zip-file">上传 ZIP 文件</label>
         <input id="zip-file" name="file" type="file" accept=".zip,application/zip" required>
+        <div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-controls="zip-file">
+          <span>
+            <span class="drop-main">拖动 ZIP 到这里，或点击选择</span>
+            <span class="drop-hint">仅支持单个 .zip 文件</span>
+            <span id="file-name" class="file-name">尚未选择文件</span>
+          </span>
+        </div>
         <button id="submit-button" type="submit">上传并开始转换</button>
       </form>
 
       <div class="status" aria-live="polite">
         <div class="status-row">
           <strong id="status-title">空闲</strong>
-          <small id="progress-text">0 / 0</small>
+          <small><span id="progress-text">0 / 0</span> · 耗时 <span id="elapsed">00:00:00</span></small>
         </div>
         <progress id="progress" max="1" value="0"></progress>
         <p id="message" class="message">正在读取任务状态…</p>
         <ul id="errors" class="errors hidden"></ul>
-        <a id="download" class="download hidden" href="/api/tasks/current/download">下载 TXT 压缩包</a>
+        <button id="download" class="download hidden" type="button">下载 TXT 压缩包</button>
         <button id="clear-button" class="hidden" type="button">清理失败任务</button>
       </div>
     </section>
@@ -130,9 +173,12 @@
   <script>
     const form = document.querySelector('#upload-form');
     const fileInput = document.querySelector('#zip-file');
+    const dropZone = document.querySelector('#drop-zone');
+    const fileName = document.querySelector('#file-name');
     const submitButton = document.querySelector('#submit-button');
     const statusTitle = document.querySelector('#status-title');
     const progressText = document.querySelector('#progress-text');
+    const elapsed = document.querySelector('#elapsed');
     const progress = document.querySelector('#progress');
     const message = document.querySelector('#message');
     const errors = document.querySelector('#errors');
@@ -142,15 +188,46 @@
       idle: '空闲', uploading: '上传中', processing: '转换中',
       completed: '已完成', downloading: '下载中', failed: '任务失败'
     };
+    let selectedFile = null;
+    let taskIsBusy = false;
+
+    function selectFile(file) {
+      if (!file || !file.name.toLowerCase().endsWith('.zip')) {
+        selectedFile = null;
+        fileInput.value = '';
+        fileName.textContent = '尚未选择文件';
+        message.textContent = '请选择一个 ZIP 文件';
+        message.className = 'message error';
+        return false;
+      }
+      selectedFile = file;
+      fileName.textContent = file.name;
+      message.textContent = 'ZIP 已选择，可以开始上传';
+      message.className = 'message';
+      return true;
+    }
+
+    function formatElapsed(totalSeconds) {
+      const seconds = Math.max(0, Number(totalSeconds) || 0);
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor((seconds % 3600) / 60);
+      const remainder = Math.floor(seconds % 60);
+      return [hours, minutes, remainder].map(value => String(value).padStart(2, '0')).join(':');
+    }
 
     function render(task) {
       const busy = task.status !== 'idle';
+      taskIsBusy = busy;
       fileInput.disabled = busy;
       submitButton.disabled = busy;
+      dropZone.classList.toggle('disabled', busy);
+      dropZone.setAttribute('aria-disabled', String(busy));
+      dropZone.tabIndex = busy ? -1 : 0;
       statusTitle.textContent = labels[task.status] || task.status;
       progress.max = Math.max(task.total || 0, 1);
       progress.value = task.completed || 0;
       progressText.textContent = `${task.completed || 0} / ${task.total || 0}`;
+      elapsed.textContent = formatElapsed(task.elapsed_seconds);
       message.textContent = task.message || '';
       message.className = `message ${task.status === 'failed' ? 'error' : task.status === 'completed' ? 'success' : ''}`;
       download.classList.toggle('hidden', task.status !== 'completed');
@@ -178,11 +255,15 @@
 
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (!fileInput.files.length) return;
+      if (!selectedFile) {
+        message.textContent = '请先选择或拖入一个 ZIP 文件';
+        message.className = 'message error';
+        return;
+      }
       submitButton.disabled = true;
       message.textContent = '正在上传 ZIP…';
       const body = new FormData();
-      body.append('file', fileInput.files[0]);
+      body.append('file', selectedFile);
       try {
         const response = await fetch('/api/tasks', { method: 'POST', body });
         const payload = await response.json();
@@ -195,17 +276,98 @@
       }
     });
 
+    fileInput.addEventListener('change', () => selectFile(fileInput.files[0]));
+
+    dropZone.addEventListener('click', () => {
+      if (!taskIsBusy) fileInput.click();
+    });
+
+    dropZone.addEventListener('keydown', event => {
+      if (!taskIsBusy && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        fileInput.click();
+      }
+    });
+
+    ['dragenter', 'dragover'].forEach(eventName => {
+      dropZone.addEventListener(eventName, event => {
+        event.preventDefault();
+        if (!taskIsBusy) dropZone.classList.add('dragging');
+      });
+    });
+
+    ['dragleave', 'drop'].forEach(eventName => {
+      dropZone.addEventListener(eventName, event => {
+        event.preventDefault();
+        dropZone.classList.remove('dragging');
+      });
+    });
+
+    dropZone.addEventListener('drop', event => {
+      if (taskIsBusy) return;
+      const files = event.dataTransfer.files;
+      if (files.length !== 1) {
+        selectFile(null);
+        message.textContent = '一次只能拖入一个 ZIP 文件';
+        return;
+      }
+      selectFile(files[0]);
+    });
+
+    window.addEventListener('dragover', event => event.preventDefault());
+    window.addEventListener('drop', event => event.preventDefault());
+
     clearButton.addEventListener('click', async () => {
       await fetch('/api/tasks/current', { method: 'DELETE' });
+      selectedFile = null;
       fileInput.value = '';
+      fileName.textContent = '尚未选择文件';
       await refresh();
     });
 
-    download.addEventListener('click', () => {
-      window.setTimeout(() => {
+    download.addEventListener('click', async () => {
+      download.disabled = true;
+      message.textContent = '正在下载 voicetxt.zip…';
+      try {
+        const response = await fetch('/api/tasks/current/download', { cache: 'no-store' });
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(payload.error || '下载失败');
+        }
+        const blob = await response.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = 'voicetxt.zip';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+
+        const completionResponse = await fetch('/api/tasks/current/download/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ succeeded: true })
+        });
+        if (!completionResponse.ok) {
+          throw new Error('文件已下载，但服务器清理失败，请刷新页面');
+        }
+        selectedFile = null;
         fileInput.value = '';
-        refresh();
-      }, 1500);
+        fileName.textContent = '尚未选择文件';
+        await refresh();
+      } catch (error) {
+        await fetch('/api/tasks/current/download/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ succeeded: false })
+        }).catch(() => {});
+        await refresh();
+        message.textContent = error.message;
+        message.className = 'message error';
+      } finally {
+        download.disabled = false;
+      }
     });
 
     refresh();

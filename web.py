@@ -2,77 +2,18 @@ import shutil
 import threading
 import time
 import uuid
-import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, send_file
 
+from archive_utils import create_result_zip, extract_audio_files
 from main import SUPPORTED_AUDIO_EXTENSIONS, load_model, transcribe_directory
 
 
 BASE_DIR = Path(__file__).resolve().parent
 WORK_DIR = BASE_DIR / "web_tasks"
 RESULT_TTL_SECONDS = 24 * 60 * 60
-WINDOWS_INVALID_CHARS = set('<>:"/\\|?*')
-WINDOWS_RESERVED_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{number}" for number in range(1, 10)),
-    *(f"LPT{number}" for number in range(1, 10)),
-}
-
-
-def _safe_windows_filename(name):
-    if not name or name[-1] in {" ", "."}:
-        return False
-    if any(char in WINDOWS_INVALID_CHARS or ord(char) < 32 for char in name):
-        return False
-    return Path(name).stem.upper() not in WINDOWS_RESERVED_NAMES
-
-
-def extract_audio_files(archive_path, destination):
-    """提取 ZIP 根目录或一层子目录内的音频。"""
-    destination.mkdir(parents=True, exist_ok=True)
-    extracted = []
-    output_names = set()
-
-    try:
-        with zipfile.ZipFile(archive_path) as archive:
-            for info in archive.infolist():
-                normalized = info.filename.replace("\\", "/")
-                path = PurePosixPath(normalized)
-                if info.is_dir():
-                    continue
-                if len(path.parts) > 2:
-                    raise ValueError("ZIP 最多只能包含一层文件夹")
-                if not _safe_windows_filename(path.name):
-                    raise ValueError(f"文件名在 Windows 下无效: {path.name}")
-                if Path(path.name).suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
-                    continue
-
-                output_name = f"{Path(path.name).stem}.txt".casefold()
-                if output_name in output_names:
-                    raise ValueError(f"存在会生成同名 TXT 的音频: {path.name}")
-                output_names.add(output_name)
-
-                target = destination / path.name
-                with archive.open(info) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output)
-                extracted.append(target)
-    except zipfile.BadZipFile as error:
-        raise ValueError("上传的文件不是有效的 ZIP") from error
-
-    if not extracted:
-        raise ValueError("ZIP 中没有找到 .mp3 或 .wav 文件")
-    return extracted
-
-
-def create_result_zip(txt_files, result_path):
-    with zipfile.ZipFile(result_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for txt_file in txt_files:
-            archive.write(txt_file, arcname=txt_file.name)
+DOWNLOAD_TIMEOUT_SECONDS = 15 * 60
 
 
 class TaskManager:
@@ -96,15 +37,32 @@ class TaskManager:
             "errors": [],
             "job_dir": None,
             "result_path": None,
+            "started_at": None,
             "finished_at": None,
+            "download_started_at": None,
         }
 
     def _public_task_locked(self):
-        return {
+        public_task = {
             key: value
             for key, value in self.task.items()
-            if key not in {"job_dir", "result_path", "finished_at"}
+            if key
+            not in {
+                "job_dir",
+                "result_path",
+                "started_at",
+                "finished_at",
+                "download_started_at",
+            }
         }
+        started_at = self.task.get("started_at")
+        finished_at = self.task.get("finished_at")
+        public_task["elapsed_seconds"] = (
+            max(0, int((finished_at or time.time()) - started_at))
+            if started_at
+            else 0
+        )
+        return public_task
 
     def _cleanup_locked(self):
         job_dir = self.task.get("job_dir")
@@ -113,6 +71,18 @@ class TaskManager:
         self.task = self._idle_task()
 
     def _expire_locked(self):
+        download_started_at = self.task.get("download_started_at")
+        if (
+            self.task["status"] == "downloading"
+            and download_started_at
+            and time.time() - download_started_at >= DOWNLOAD_TIMEOUT_SECONDS
+        ):
+            self.task.update(
+                status="completed",
+                message="下载未完成，可以重新下载",
+                download_started_at=None,
+            )
+
         finished_at = self.task.get("finished_at")
         if (
             self.task["status"] in {"completed", "failed"}
@@ -140,6 +110,7 @@ class TaskManager:
                 "status": "uploading",
                 "message": "正在保存上传文件",
                 "job_dir": job_dir,
+                "started_at": time.time(),
             }
 
         try:
@@ -172,7 +143,9 @@ class TaskManager:
             txt_dir = job_dir / "txt"
             with self.lock:
                 self.task.update(status="processing", message="正在检查 ZIP 文件")
-            audio_files = extract_audio_files(archive_path, audio_dir)
+            audio_files = extract_audio_files(
+                archive_path, audio_dir, SUPPORTED_AUDIO_EXTENSIONS
+            )
 
             with self.lock:
                 self.task.update(total=len(audio_files), message="正在加载语音模型")
@@ -189,7 +162,7 @@ class TaskManager:
                 detail = errors[0] if errors else "没有生成任何 TXT 文件"
                 raise RuntimeError(detail)
 
-            result_path = job_dir / "voice-txt-result.zip"
+            result_path = job_dir / "voicetxt.zip"
             create_result_zip(txt_files, result_path)
             message = "转换完成，可以下载"
             if errors:
@@ -219,13 +192,26 @@ class TaskManager:
             if self.task["status"] != "completed":
                 return None
             result_path = self.task["result_path"]
-            self.task.update(status="downloading", message="正在下载结果")
+            self.task.update(
+                status="downloading",
+                message="正在向浏览器传输结果",
+                download_started_at=time.time(),
+            )
             return result_path
 
-    def finish_download(self):
+    def finish_download(self, succeeded):
         with self.lock:
-            if self.task["status"] == "downloading":
+            if self.task["status"] != "downloading":
+                return False
+            if succeeded:
                 self._cleanup_locked()
+            else:
+                self.task.update(
+                    status="completed",
+                    message="下载失败，可以重新下载",
+                    download_started_at=None,
+                )
+            return True
 
     def clear_failed(self):
         with self.lock:
@@ -273,11 +259,19 @@ def download_result():
     response = send_file(
         result_path,
         as_attachment=True,
-        download_name="voice-txt-result.zip",
+        download_name="voicetxt.zip",
         mimetype="application/zip",
     )
-    response.call_on_close(manager.finish_download)
     return response
+
+
+@app.post("/api/tasks/current/download/complete")
+def complete_download():
+    payload = request.get_json(silent=True) or {}
+    succeeded = payload.get("succeeded") is True
+    if not manager.finish_download(succeeded):
+        return jsonify(error="当前没有正在下载的任务"), 409
+    return jsonify(manager.snapshot())
 
 
 @app.delete("/api/tasks/current")
