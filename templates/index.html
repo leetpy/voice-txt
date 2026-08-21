@@ -143,7 +143,7 @@
     <section class="panel" aria-labelledby="upload-title">
       <form id="upload-form">
         <label id="upload-title" for="zip-file">上传 ZIP 文件</label>
-        <input id="zip-file" name="file" type="file" accept=".zip,application/zip" required>
+        <input id="zip-file" name="file" type="file" accept=".zip,application/zip">
         <div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-controls="zip-file">
           <span>
             <span class="drop-main">拖动 ZIP 到这里，或点击选择</span>
@@ -157,7 +157,11 @@
       <div class="status" aria-live="polite">
         <div class="status-row">
           <strong id="status-title">空闲</strong>
-          <small><span id="progress-text">0 / 0</span> · 耗时 <span id="elapsed">00:00:00</span></small>
+          <small>
+            <span id="progress-text">0 / 0</span>
+            · 耗时 <span id="elapsed">00:00:00</span>
+            · 预计剩余 <span id="remaining">--</span>
+          </small>
         </div>
         <progress id="progress" max="1" value="0"></progress>
         <p id="message" class="message">正在读取任务状态…</p>
@@ -179,6 +183,7 @@
     const statusTitle = document.querySelector('#status-title');
     const progressText = document.querySelector('#progress-text');
     const elapsed = document.querySelector('#elapsed');
+    const remaining = document.querySelector('#remaining');
     const progress = document.querySelector('#progress');
     const message = document.querySelector('#message');
     const errors = document.querySelector('#errors');
@@ -215,6 +220,23 @@
       return [hours, minutes, remainder].map(value => String(value).padStart(2, '0')).join(':');
     }
 
+    function estimateRemaining(task) {
+      if (task.status === 'completed' || task.status === 'downloading') {
+        return '00:00:00';
+      }
+      if (task.status !== 'processing') {
+        return '--';
+      }
+      const completed = Number(task.completed) || 0;
+      const total = Number(task.total) || 0;
+      if (completed === 0 || total === 0) {
+        return '计算中';
+      }
+      const remainingFiles = Math.max(total - completed, 0);
+      const secondsPerFile = (Number(task.elapsed_seconds) || 0) / completed;
+      return formatElapsed(Math.ceil(secondsPerFile * remainingFiles));
+    }
+
     function render(task) {
       const busy = task.status !== 'idle';
       taskIsBusy = busy;
@@ -228,6 +250,7 @@
       progress.value = task.completed || 0;
       progressText.textContent = `${task.completed || 0} / ${task.total || 0}`;
       elapsed.textContent = formatElapsed(task.elapsed_seconds);
+      remaining.textContent = estimateRemaining(task);
       message.textContent = task.message || '';
       message.className = `message ${task.status === 'failed' ? 'error' : task.status === 'completed' ? 'success' : ''}`;
       download.classList.toggle('hidden', task.status !== 'completed');
