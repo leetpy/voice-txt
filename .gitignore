@@ -4,3 +4,6 @@ voices
 voices.zip
 voicetxt
 voicetxt.zip
+
+#py
+__pycache__

@@ -26,30 +26,8 @@ def transcribe_audio(audio_path, model, language="zh"):
     return zhconv.convert(text, "zh-cn"), info.duration, elapsed
 
 
-def main():
-    # 设置目录路径
-    voice_dir = Path("voices")
-    voicetxt_dir = Path("voicetxt")
-
-    # 确保输出目录存在
-    voicetxt_dir.mkdir(parents=True, exist_ok=True)
-
-    # 获取所有支持的音频文件
-    audio_files = []
-    if voice_dir.exists():
-        audio_files = sorted(
-            file
-            for file in voice_dir.iterdir()
-            if file.is_file() and file.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
-        )
-    total_files = len(audio_files)
-
-    if total_files == 0:
-        print(f"在 {voice_dir} 目录下没有找到 .mp3 或 .wav 文件")
-        return
-
-    print(f"找到 {total_files} 个音频文件，开始转换...")
-
+def load_model():
+    """检查 CUDA 并加载可复用的 faster-whisper 模型。"""
     # 本程序要求使用 NVIDIA GPU，避免静默回退到 CPU
     try:
         gpu_count = ctranslate2.get_cuda_device_count()
@@ -74,26 +52,45 @@ def main():
             "faster-whisper GPU 模型加载失败，请检查 CUDA 12 DLL 和显存"
         ) from error
 
-    model = BatchedInferencePipeline(model=whisper_model)
-    print("模型加载完成\n")
+    return BatchedInferencePipeline(model=whisper_model)
 
-    # 遍历每个文件进行转换
+
+def find_audio_files(voice_dir):
+    voice_dir = Path(voice_dir)
+    if not voice_dir.exists():
+        return []
+    return sorted(
+        file
+        for file in voice_dir.iterdir()
+        if file.is_file() and file.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+    )
+
+
+def transcribe_directory(voice_dir, output_dir, model, progress_callback=None):
+    """转换目录中的音频，返回成功生成的文件及失败信息。"""
+    voice_dir = Path(voice_dir)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    audio_files = find_audio_files(voice_dir)
+    total_files = len(audio_files)
+    if total_files == 0:
+        raise ValueError("ZIP 中没有找到 .mp3 或 .wav 文件")
+
+    generated_files = []
+    errors = []
     for idx, audio_file in enumerate(audio_files, 1):
-        print(f"[{idx}/{total_files}] 正在处理: {audio_file.name}")
+        if progress_callback:
+            progress_callback(idx - 1, total_files, audio_file.name)
 
+        print(f"[{idx}/{total_files}] 正在处理: {audio_file.name}")
         try:
-            # 转换音频
             text, audio_duration, elapsed = transcribe_audio(
                 str(audio_file), model, language="zh"
             )
-
-            # 生成输出文件名（替换后缀为 .txt）
-            txt_filename = audio_file.stem + ".txt"
-            txt_path = voicetxt_dir / txt_filename
-
-            # 保存到文件
-            with open(txt_path, "w", encoding="utf-8") as f:
-                f.write(text)
+            txt_path = output_dir / f"{audio_file.stem}.txt"
+            txt_path.write_text(text, encoding="utf-8")
+            generated_files.append(txt_path)
 
             realtime_speed = audio_duration / elapsed if elapsed > 0 else 0
             print(
@@ -102,11 +99,29 @@ def main():
                 f"速度: {realtime_speed:.1f}x 实时"
             )
             print(f"  已保存到: {txt_path}\n")
+        except Exception as error:
+            message = f"{audio_file.name}: {error}"
+            errors.append(message)
+            print(f"  错误: {error}\n")
 
-        except Exception as e:
-            print(f"  错误: {e}\n")
-            continue
+        if progress_callback:
+            progress_callback(idx, total_files, audio_file.name)
 
+    return generated_files, errors
+
+
+def main():
+    voice_dir = Path("voices")
+    voicetxt_dir = Path("voicetxt")
+    audio_files = find_audio_files(voice_dir)
+    if not audio_files:
+        print(f"在 {voice_dir} 目录下没有找到 .mp3 或 .wav 文件")
+        return
+
+    print(f"找到 {len(audio_files)} 个音频文件，开始转换...")
+    model = load_model()
+    print("模型加载完成\n")
+    transcribe_directory(voice_dir, voicetxt_dir, model)
     print("所有文件处理完成！")
 
 
