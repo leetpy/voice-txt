@@ -33,7 +33,7 @@ def _safe_windows_filename(name):
 
 
 def extract_audio_files(archive_path, destination):
-    """只提取 ZIP 顶层音频，并拒绝 Windows 下不安全或冲突的文件名。"""
+    """提取 ZIP 根目录或一层子目录内的音频。"""
     destination.mkdir(parents=True, exist_ok=True)
     extracted = []
     output_names = set()
@@ -45,8 +45,8 @@ def extract_audio_files(archive_path, destination):
                 path = PurePosixPath(normalized)
                 if info.is_dir():
                     continue
-                if len(path.parts) != 1:
-                    raise ValueError("ZIP 只能包含顶层文件，不能包含文件夹")
+                if len(path.parts) > 2:
+                    raise ValueError("ZIP 最多只能包含一层文件夹")
                 if not _safe_windows_filename(path.name):
                     raise ValueError(f"文件名在 Windows 下无效: {path.name}")
                 if Path(path.name).suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
